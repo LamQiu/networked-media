@@ -1,491 +1,1052 @@
-const video = document.getElementById("video");
-const app = document.getElementById("app");
-const stage = document.getElementById("stage");
-const loading = document.getElementById("loading");
-const progressEl = document.getElementById("model-progress");
-const progressLabel = document.getElementById("model-progress-label");
-const startSessionBtn = document.getElementById("start-session");
-const openWindowsBtn = document.getElementById("open-windows");
-const windowHint = document.getElementById("window-hint");
+const COLS = 5;
+const ROWS = 3;
+/** /random is edge-cached and often returns the same plant; use paged list + random offset. */
+const PLANTS_LIST_API = "https://api.rootfast.org/v1/plants";
+const PLANT_POOL_TARGET = 6;
+const PLANT_TOTAL_ESTIMATE = 27000;
 
-/**
- * Scale cropped feature windows up while keeping the box aspect ratio.
- * Longer side targets at least TARGET_LONG_SIDE css pixels.
- */
-const WINDOW_SCALE = 3;
-const TARGET_LONG_SIDE = 240;
-const MIN_SIDE = 48;
-const RESIZE_THRESHOLD_PX = 12;
-const RESIZE_MIN_INTERVAL_MS = 400;
+const dotBtn = document.getElementById("dot");
+const gridZone = document.getElementById("grid-zone");
+const PANORA_URL = "https://panora.digital/";
+const KALIMBA_URL =
+  "https://iplaymusic.com/percussion/online-virtual-kalimba/";
+const YOUTUBE_PLAYER_URL = `${window.location.origin}/youtube-player.html`;
+const OPENFIELD_URL = "https://eyes8.itch.io/open-field";
+const LAM_GALLERY_URL = "https://lamqiugallery.carrd.co/";
 
-/** Main browser window → right third of the screen */
-const MAIN_WIDTH_RATIO = 1 / 3;
-
-const FEATURES = {
-  leftEye: {
-    label: "Left eye",
-    indices: [36, 37, 38, 39, 40, 41],
-    pad: 12,
-    left: 40,
-    top: 80,
-  },
-  rightEye: {
-    label: "Right eye",
-    indices: [42, 43, 44, 45, 46, 47],
-    pad: 12,
-    left: 280,
-    top: 80,
-  },
-  nose: {
-    label: "Nose",
-    indices: [27, 28, 29, 30, 31, 32, 33, 34, 35],
-    pad: 10,
-    left: 40,
-    top: 260,
-  },
-  mouth: {
-    label: "Mouth",
-    indices: [
-      48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-      67,
-    ],
-    pad: 10,
-    left: 280,
-    top: 260,
-  },
-};
-
-/** @type {Record<string, { win: Window, canvas: HTMLCanvasElement, lastResizeAt: number, lastW: number, lastH: number } | null>} */
-const featureWindows = {
-  leftEye: null,
-  rightEye: null,
-  nose: null,
-  mouth: null,
-};
-
-const latestBoxes = {
-  leftEye: null,
-  rightEye: null,
-  nose: null,
-  mouth: null,
-};
-
-const MODEL_LOADERS = [
-  () => faceapi.nets.tinyFaceDetector.loadFromUri("./models"),
-  () => faceapi.nets.faceLandmark68Net.loadFromUri("./models"),
-  () => faceapi.nets.faceRecognitionNet.loadFromUri("./models"),
-  () => faceapi.nets.faceExpressionNet.loadFromUri("./models"),
+/** First click = lam; then plants, with these specials at a fixed spacing. */
+const SPECIAL_EVERY = 4;
+const SPECIALS = [
+  { type: "panora" },
+  { type: "kalimba" },
+  { type: "youtube", videoId: "dpME5KSA31o" },
+  { type: "youtube", videoId: "9v7BRBT5lk4", start: 13 },
+  { type: "openfield" },
 ];
+const DOT_LABEL_START = "......";
 
-let detectionStarted = false;
-let sessionStarted = false;
+let clickCount = 0;
+let specialsOpened = 0;
+let dotsLeft = DOT_LABEL_START.length;
+let allSpecialsDone = false;
 
-function setProgress(done, total) {
-  const pct = Math.round((done / total) * 100);
-  progressEl.value = pct;
-  progressLabel.textContent = `${pct}%`;
-}
+/** @type {{ col: number, row: number }[]} */
+let remaining = [];
 
-async function loadModels() {
-  const total = MODEL_LOADERS.length;
-  setProgress(0, total);
-  for (let i = 0; i < total; i++) {
-    await MODEL_LOADERS[i]();
-    setProgress(i + 1, total);
-  }
-}
+/** @type {{ win: Window, col: number, row: number, winW: number, winH: number }[]} */
+const childWindows = [];
 
-async function startVideo() {
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: {} });
-    video.srcObject = stream;
-  } catch (err) {
-    console.error(err);
-    windowHint.textContent =
-      "Camera permission failed. Allow the camera and reload.";
-  }
-}
+/** @type {{ photoUrl: string, title: string, width: number, height: number }[]} */
+const plantPool = [];
 
-function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, value));
-}
+/** @type {Set<string>} */
+const recentPhotoUrls = new Set();
 
-function boxFromPoints(points, pad, frameW, frameH) {
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const p of points) {
-    minX = Math.min(minX, p.x);
-    minY = Math.min(minY, p.y);
-    maxX = Math.max(maxX, p.x);
-    maxY = Math.max(maxY, p.y);
-  }
-  const x = clamp(Math.floor(minX - pad), 0, frameW - 1);
-  const y = clamp(Math.floor(minY - pad), 0, frameH - 1);
-  const right = clamp(Math.ceil(maxX + pad), 0, frameW);
-  const bottom = clamp(Math.ceil(maxY + pad), 0, frameH);
-  return {
-    x,
-    y,
-    width: Math.max(1, right - x),
-    height: Math.max(1, bottom - y),
-  };
-}
+let spinOn = false;
+let breatheOn = false;
+let pulseOn = false;
+let rainOn = false;
+let blurOn = false;
+let opening = false;
+let fillingPool = false;
 
-/** Keep aspect ratio of the feature box; never force a square min size. */
-function contentSizeFromBox(box) {
-  const srcW = Math.max(1, box.width);
-  const srcH = Math.max(1, box.height);
-  const longSide = Math.max(srcW, srcH);
-  const scale = Math.max(WINDOW_SCALE, TARGET_LONG_SIDE / longSide);
-  let width = Math.round(srcW * scale);
-  let height = Math.round(srcH * scale);
-
-  const minDim = Math.min(width, height);
-  if (minDim < MIN_SIDE) {
-    const bump = MIN_SIDE / minDim;
-    width = Math.round(width * bump);
-    height = Math.round(height * bump);
-  }
-
-  return { width, height };
-}
-
-function chromeSize(win) {
-  const w = win.outerWidth - win.innerWidth;
-  const h = win.outerHeight - win.innerHeight;
-  return {
-    w: Number.isFinite(w) && w >= 0 ? w : 0,
-    h: Number.isFinite(h) && h > 0 ? h : 28,
-  };
-}
-
-function applyCanvasSize(canvas, width, height) {
-  if (canvas.width !== width || canvas.height !== height) {
-    canvas.width = width;
-    canvas.height = height;
-  }
-  canvas.style.width = `${width}px`;
-  canvas.style.height = `${height}px`;
+/**
+ * Image in the main window:
+ * - width / left: absolute to the screen
+ * - height / top: relative to this browser window
+ */
+function imageBounds() {
+  const width = screen.width * 0.2;
+  const height = window.innerHeight * 0.2;
+  const left = screen.width * 0.25;
+  const topInWindow = (window.innerHeight - height) / 2;
+  return { left, topInWindow, width, height };
 }
 
 /**
- * Shrink/dock the main browser window to the right 1/3 of the screen.
- * Must run from a user gesture. True OS minimize is not allowed by browsers.
+ * Popup grid pinned to the absolute left of the screen.
+ * Used for position anchors; each window sizes to its plant photo.
  */
-function dockMainWindow() {
-  const availLeft = window.screen.availLeft || 0;
-  const availTop = window.screen.availTop || 0;
-  const availW = window.screen.availWidth || window.screen.width;
-  const availH = window.screen.availHeight || window.screen.height;
-  const width = Math.max(320, Math.round(availW * MAIN_WIDTH_RATIO));
-  const height = availH;
-  const left = availLeft + availW - width;
-  const top = availTop;
+function gridBounds() {
+  const width = screen.width * 0.5;
+  const height = screen.height * 0.55;
+  const left = 0;
+  const top = (screen.height - height) / 2;
+  return { left, top, width, height };
+}
+
+const BUTTON_MARGIN = 24;
+
+/**
+ * Image: screen-pinned X, window-relative Y/height.
+ * Button: screen-pinned.
+ */
+function syncPinnedToScreen() {
+  const image = imageBounds();
+  const gridX = image.left - window.screenX;
+  gridZone.style.width = `${image.width}px`;
+  gridZone.style.height = `${image.height}px`;
+  gridZone.style.transform = `translate(${gridX}px, ${image.topInWindow}px)`;
+
+  const w = dotBtn.offsetWidth || 12;
+  const h = dotBtn.offsetHeight || 18;
+  const left = screen.width - BUTTON_MARGIN - w;
+  const top = Math.round((screen.height - h) / 2);
+  dotBtn.style.transform = `translate(${left - window.screenX}px, ${
+    top - window.screenY
+  }px)`;
+}
+
+function cellOrigin(col, row) {
+  const grid = gridBounds();
+  const cellW = Math.floor(grid.width / COLS);
+  const cellH = Math.floor(grid.height / ROWS);
+  return {
+    left: Math.round(grid.left + col * cellW),
+    top: Math.round(grid.top + row * cellH),
+  };
+}
+
+/** Random popup size: a bit larger than the plant photo. */
+function randomWindowSizeForPlant(plantW, plantH) {
+  const baseW = Math.max(120, plantW || 320);
+  const baseH = Math.max(120, plantH || 320);
+  const scale = 1.06 + Math.random() * 0.14;
+  const padW = 16 + Math.random() * 48;
+  const padH = 16 + Math.random() * 48;
+  return {
+    width: Math.round(baseW * scale + padW),
+    height: Math.round(baseH * scale + padH),
+  };
+}
+
+function rebuildRemaining() {
+  remaining = [];
+  for (let row = 0; row < ROWS; row++) {
+    for (let col = 0; col < COLS; col++) {
+      remaining.push({ col, row });
+    }
+  }
+}
+
+function updateDotLabel() {
+  if (dotsLeft <= 0) {
+    dotBtn.textContent = "";
+    dotBtn.hidden = true;
+    dotBtn.disabled = true;
+  } else {
+    dotBtn.hidden = false;
+    dotBtn.textContent = ".".repeat(dotsLeft);
+  }
+  syncPinnedToScreen();
+}
+
+function consumeDot() {
+  if (dotsLeft <= 0) return;
+  dotsLeft -= 1;
+  updateDotLabel();
+}
+
+function updateOpenButton() {
+  if (dotsLeft <= 0) {
+    dotBtn.disabled = true;
+    return;
+  }
+  dotBtn.disabled = opening;
+}
+
+function releaseCell(col, row) {
+  const already = remaining.some((cell) => cell.col === col && cell.row === row);
+  if (!already) {
+    remaining.push({ col, row });
+  }
+  updateOpenButton();
+}
+
+/** Detect closed popups and free their grid cells for reopen. */
+function pruneClosedChildren() {
+  for (let i = childWindows.length - 1; i >= 0; i--) {
+    const entry = childWindows[i];
+    if (entry.win.closed) {
+      childWindows.splice(i, 1);
+      releaseCell(entry.col, entry.row);
+    }
+  }
+}
+
+function forEachOpenChild(fn) {
+  pruneClosedChildren();
+  for (const entry of childWindows) {
+    try {
+      fn(entry);
+    } catch (err) {
+      console.warn(err);
+    }
+  }
+}
+
+function plantImg(win) {
+  return win.document.getElementById("plant");
+}
+
+function applySpin(win, on) {
+  const img = plantImg(win);
+  if (!img) return;
+  img.classList.toggle("spin", on);
+}
+
+function applyBreathe(win, on) {
+  win.document.body.classList.toggle("breathe", on);
+}
+
+function applyPulse(win, on) {
+  const img = plantImg(win);
+  if (!img) return;
+  img.classList.toggle("pulse", on);
+}
+
+function resetChildVisuals(win) {
+  win.document.body.classList.remove("breathe");
+  const img = plantImg(win);
+  if (img) {
+    img.classList.remove("spin", "pulse");
+  }
+}
+
+function toProxiedPlantUrl(photoUrl) {
+  return `${window.location.origin}/plant-image?url=${encodeURIComponent(photoUrl)}`;
+}
+
+function applyRain(win, on) {
+  if (win.PlantRainControl) {
+    win.PlantRainControl.setEnabled(on);
+    return;
+  }
+  initRainForWindow(win, () => {
+    if (win.PlantRainControl) {
+      win.PlantRainControl.setEnabled(on);
+    }
+  });
+}
+
+function applyBlur(win, on) {
+  if (win.closed || !win.document || !win.document.body) return;
+  win.document.body.classList.toggle("blur-on", on);
+}
+
+function injectRainScript(win) {
+  return new Promise((resolve, reject) => {
+    if (win.PlantRain) {
+      resolve();
+      return;
+    }
+    const existing = win.document.querySelector("script[data-rain-effect]");
+    if (existing) {
+      existing.addEventListener("load", () => resolve(), { once: true });
+      existing.addEventListener("error", () => reject(new Error("rain script failed")), {
+        once: true,
+      });
+      return;
+    }
+    const script = win.document.createElement("script");
+    script.src = `${window.location.origin}/rain-effect.js?v=3`;
+    script.async = false;
+    script.dataset.rainEffect = "1";
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error("rain script failed"));
+    win.document.head.appendChild(script);
+  });
+}
+
+function initRainForWindow(win, onReady) {
+  async function setup() {
+    if (win.closed) return;
+    try {
+      await injectRainScript(win);
+      if (win.closed || win.PlantRainControl) {
+        if (onReady) onReady();
+        return;
+      }
+      const img = plantImg(win);
+      const canvas = win.document.getElementById("rain");
+      if (!img || !canvas || !win.PlantRain) {
+        if (onReady) onReady();
+        return;
+      }
+      const start = () => {
+        if (win.closed || win.PlantRainControl) {
+          if (onReady) onReady();
+          return;
+        }
+        try {
+          win.PlantRainControl = win.PlantRain.attach(canvas, img);
+          win.PlantRainControl.setEnabled(rainOn);
+        } catch (err) {
+          console.warn("rain init failed", err);
+        }
+        if (onReady) onReady();
+      };
+      if (img.complete && img.naturalWidth) start();
+      else img.addEventListener("load", start, { once: true });
+    } catch (err) {
+      console.warn(err);
+      if (onReady) onReady();
+    }
+  }
+  setup();
+}
+
+/**
+ * Fit the popup's content area to the image.
+ * Use resizeBy(inner delta) instead of outer+chrome math — Safari/macOS
+ * chrome compensation was leaving a black bar under each photo.
+ */
+function fitWindowToImage(win, photoW, photoH) {
+  if (!win || win.closed) return;
+
+  const img = plantImg(win);
+  const needW = Math.round(
+    (img && (img.naturalWidth || img.offsetWidth)) || photoW || 0
+  );
+  const needH = Math.round(
+    (img && (img.naturalHeight || img.offsetHeight)) || photoH || 0
+  );
+  if (!needW || !needH) return;
+
+  const dW = needW - win.innerWidth;
+  const dH = needH - win.innerHeight;
+  if (dW === 0 && dH === 0) return;
 
   try {
-    window.resizeTo(width, height);
-    window.moveTo(left, top);
-    // Safari sometimes applies only one of the two on first call
-    setTimeout(() => {
-      try {
-        window.resizeTo(width, height);
-        window.moveTo(left, top);
-      } catch {
-        /* ignore */
+    win.resizeBy(dW, dH);
+  } catch (_) {
+    try {
+      win.resizeTo(
+        win.outerWidth + dW,
+        win.outerHeight + dH
+      );
+    } catch (__) {
+      /* ignore */
+    }
+  }
+}
+
+/** Retry fit — first passes often run before layout settles. */
+function resizeWindowToPhotoReliable(win, photoW, photoH) {
+  const delays = [0, 40, 100, 200, 400, 700];
+  for (const delay of delays) {
+    setTimeout(() => fitWindowToImage(win, photoW, photoH), delay);
+  }
+}
+
+function loadImageSize(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => {
+      const width = img.naturalWidth || img.width;
+      const height = img.naturalHeight || img.height;
+      if (!width || !height) {
+        reject(new Error("image has no dimensions"));
+        return;
       }
-    }, 50);
+      resolve({ width, height });
+    };
+    img.onerror = () => reject(new Error("image load failed"));
+    img.src = url;
+  });
+}
+
+async function fetchPlantCandidates() {
+  const offset = Math.floor(Math.random() * PLANT_TOTAL_ESTIMATE);
+  const url = `${PLANTS_LIST_API}?limit=40&offset=${offset}&_=${Date.now()}`;
+  const res = await fetch(url, { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(`plant list ${res.status}`);
+  }
+  const data = await res.json();
+  const plants = Array.isArray(data.plants) ? data.plants : [];
+  return plants
+    .filter((plant) => plant && (plant.photo_url || plant.photo_thumb_url))
+    .map((plant) => ({
+      photoUrl: plant.photo_url || plant.photo_thumb_url,
+      title: plant.common_name || plant.scientific_name || "plant",
+    }));
+}
+
+async function fetchOneFreshPlant() {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const candidates = await fetchPlantCandidates();
+    const shuffled = candidates.sort(() => Math.random() - 0.5);
+    for (const candidate of shuffled) {
+      if (recentPhotoUrls.has(candidate.photoUrl)) continue;
+      try {
+        const size = await loadImageSize(candidate.photoUrl);
+        recentPhotoUrls.add(candidate.photoUrl);
+        if (recentPhotoUrls.size > 40) {
+          const first = recentPhotoUrls.values().next().value;
+          recentPhotoUrls.delete(first);
+        }
+        return {
+          photoUrl: candidate.photoUrl,
+          title: candidate.title,
+          width: size.width,
+          height: size.height,
+        };
+      } catch (_) {
+        /* try next candidate */
+      }
+    }
+  }
+  throw new Error("could not fetch a fresh plant photo");
+}
+
+async function ensurePlantPool() {
+  if (fillingPool) return;
+  fillingPool = true;
+  try {
+    while (plantPool.length < PLANT_POOL_TARGET) {
+      const plant = await fetchOneFreshPlant();
+      plantPool.push(plant);
+    }
+  } catch (err) {
+    console.warn(err);
+  } finally {
+    fillingPool = false;
+  }
+}
+
+async function takePlant() {
+  if (plantPool.length === 0) {
+    await ensurePlantPool();
+  }
+  const plant = plantPool.shift();
+  ensurePlantPool();
+  if (!plant) {
+    return fetchOneFreshPlant();
+  }
+  return plant;
+}
+
+function writePlantDocument(win, { photoUrl, title, width, height }) {
+  const safeTitle = String(title).replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const displayUrl = toProxiedPlantUrl(photoUrl);
+  const safeUrl = String(displayUrl).replace(/"/g, "&quot;");
+  const w = Math.round(width) || 0;
+  const h = Math.round(height) || 0;
+  const sizeAttr = w && h ? ` width="${w}" height="${h}"` : "";
+  const sizeStyle =
+    w && h ? `width:${w}px;height:${h}px;` : "width:auto;height:auto;";
+  const rainScriptUrl = `${window.location.origin}/rain-effect.js?v=3`;
+
+  win.document.open();
+  win.document.write(`<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <base href="${window.location.origin}/" />
+    <title>${safeTitle}</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        min-width: 0;
+        min-height: 0;
+        overflow: hidden;
+        background: #111;
+        position: relative;
+      }
+
+      body.breathe {
+        animation: breathe 1.4s ease-in-out infinite;
+      }
+
+      /*
+        Frame = window (free shrink). Photo stays native-sized when smaller
+        (crop); scales up uniformly when the window is larger so no black bars.
+      */
+      #frame {
+        position: absolute;
+        inset: 0;
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        line-height: 0;
+      }
+
+      #plant {
+        display: block;
+        flex: 0 0 auto;
+        max-width: none !important;
+        max-height: none !important;
+        object-fit: fill;
+        transform-origin: center center;
+        ${sizeStyle}
+      }
+
+      #rain {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        display: none;
+        z-index: 2;
+        pointer-events: none;
+      }
+
+      body.rain-on #rain {
+        display: block;
+      }
+
+      body.rain-on #frame {
+        visibility: hidden;
+      }
+
+      body.blur-on #frame,
+      body.blur-on #rain {
+        filter: blur(2px);
+      }
+
+      #plant.spin {
+        animation: spinY 6s linear infinite;
+      }
+
+      #plant.pulse {
+        animation: pulse 0.9s ease-in-out infinite;
+      }
+
+      #plant.spin.pulse {
+        animation:
+          spinY 6s linear infinite,
+          pulse 0.9s ease-in-out infinite;
+      }
+
+      @keyframes spinY {
+        from { transform: rotateY(0deg); }
+        to { transform: rotateY(360deg); }
+      }
+
+      @keyframes breathe {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.25; }
+      }
+
+      @keyframes pulse {
+        0%, 100% { transform: scale(1); }
+        50% { transform: scale(1.08); }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="frame">
+      <img id="plant" src="${safeUrl}" alt="${safeTitle}"${sizeAttr} />
+    </div>
+    <canvas id="rain"></canvas>
+    <script src="${rainScriptUrl}" data-rain-effect="1"></script>
+    <script>
+      (function () {
+        var img = document.getElementById("plant");
+        var baseW = ${w || 0};
+        var baseH = ${h || 0};
+        function layout() {
+          if (!img) return;
+          var nw = img.naturalWidth || baseW || 1;
+          var nh = img.naturalHeight || baseH || 1;
+          // Never smaller than native (crop); scale up to cover so no black bars.
+          var scale = Math.max(
+            1,
+            window.innerWidth / nw,
+            window.innerHeight / nh
+          );
+          img.style.width = Math.round(nw * scale) + "px";
+          img.style.height = Math.round(nh * scale) + "px";
+        }
+        window.addEventListener("resize", layout);
+        if (img.complete && img.naturalWidth) layout();
+        else img.addEventListener("load", layout);
+        layout();
+      })();
+    </script>
+  </body>
+</html>`);
+  win.document.close();
+}
+
+function bindPlantLoadResize(win, photoW, photoH) {
+  const img = plantImg(win);
+  if (!img) {
+    resizeWindowToPhotoReliable(win, photoW, photoH);
+    return;
+  }
+
+  const run = () => resizeWindowToPhotoReliable(win, photoW, photoH);
+  if (img.complete && img.naturalWidth) {
+    run();
+  } else {
+    img.addEventListener("load", run, { once: true });
+  }
+  run();
+}
+
+/** Keep the opener above newly created popups (best-effort; browsers vary). */
+function keepMainOnTop(childWin) {
+  try {
+    if (childWin && !childWin.closed) childWin.blur();
+  } catch (_) {
+    /* ignore */
+  }
+  try {
+    window.focus();
+  } catch (_) {
+    /* ignore */
+  }
+  // Re-assert after the popup finishes coming to front.
+  setTimeout(() => {
+    try {
+      window.focus();
+    } catch (_) {
+      /* ignore */
+    }
+  }, 0);
+  setTimeout(() => {
+    try {
+      window.focus();
+    } catch (_) {
+      /* ignore */
+    }
+  }, 50);
+}
+
+function openBlankCellWindow(col, row, width, height) {
+  const origin = cellOrigin(col, row);
+  const features = [
+    `popup=yes`,
+    `width=${Math.max(100, Math.round(width))}`,
+    `height=${Math.max(100, Math.round(height))}`,
+    `left=${origin.left}`,
+    `top=${origin.top}`,
+  ].join(",");
+
+  const win = window.open(
+    "about:blank",
+    `cell-${col}-${row}-${Date.now()}`,
+    features
+  );
+  if (!win) return null;
+
+  try {
+    win.moveTo(origin.left, origin.top);
+  } catch (_) {
+    /* ignore */
+  }
+  keepMainOnTop(win);
+  return win;
+}
+
+function finalizePlantWindow(win, col, row, plant, winSize) {
+  writePlantDocument(win, plant);
+
+  const origin = cellOrigin(col, row);
+  try {
+    win.moveTo(origin.left, origin.top);
+    win.resizeTo(winSize.width, winSize.height);
+  } catch (_) {
+    /* ignore */
+  }
+
+  initRainForWindow(win);
+  applySpin(win, spinOn);
+  applyBreathe(win, breatheOn);
+  applyPulse(win, pulseOn);
+  applyRain(win, rainOn);
+  applyBlur(win, blurOn);
+  keepMainOnTop(win);
+
+  childWindows.push({
+    win,
+    col,
+    row,
+    winW: winSize.width,
+    winH: winSize.height,
+  });
+}
+
+async function openCellWindow(col, row) {
+  // Prefer a prefetched plant so content is ready in the same gesture turn.
+  let plant = plantPool.shift();
+  ensurePlantPool();
+
+  if (plant) {
+    const winSize = randomWindowSizeForPlant(plant.width, plant.height);
+    const win = openBlankCellWindow(col, row, winSize.width, winSize.height);
+    if (!win) {
+      plantPool.unshift(plant);
+      return false;
+    }
+    try {
+      finalizePlantWindow(win, col, row, plant, winSize);
+      return true;
+    } catch (err) {
+      console.warn(err);
+      return false;
+    }
+  }
+
+  // Pool empty: open immediately (keeps popup permission), then fill.
+  const provisional = randomWindowSizeForPlant(320, 320);
+  const win = openBlankCellWindow(col, row, provisional.width, provisional.height);
+  if (!win) return false;
+
+  try {
+    win.document.title = "loading…";
+    win.document.body.style.cssText =
+      "margin:0;background:#111;color:#eee;font:14px sans-serif;display:grid;place-items:center;height:100vh;";
+    win.document.body.textContent = "loading plant…";
+
+    plant = await fetchOneFreshPlant();
+    if (win.closed) return false;
+
+    const winSize = randomWindowSizeForPlant(plant.width, plant.height);
+    finalizePlantWindow(win, col, row, plant, winSize);
     return true;
   } catch (err) {
-    console.warn("Could not dock main window:", err);
+    console.warn(err);
+    if (!win.closed) {
+      try {
+        win.document.body.textContent = "failed to load plant";
+      } catch (_) {
+        /* ignore */
+      }
+    }
     return false;
   }
 }
 
-function resizeFeatureWindow(entry, width, height, { force = false } = {}) {
-  const { win } = entry;
-  if (win.closed) return;
-
-  const now = performance.now();
-  const sizeChanged =
-    Math.abs(entry.lastW - width) > RESIZE_THRESHOLD_PX ||
-    Math.abs(entry.lastH - height) > RESIZE_THRESHOLD_PX;
-  const due = force || now - entry.lastResizeAt >= RESIZE_MIN_INTERVAL_MS;
-
-  applyCanvasSize(entry.canvas, width, height);
-
-  if (!force && !sizeChanged) return;
-  if (!force && !due) return;
-
-  const chrome = chromeSize(win);
-  try {
-    win.resizeTo(width + chrome.w, height + chrome.h);
-    entry.lastResizeAt = now;
-    entry.lastW = width;
-    entry.lastH = height;
-  } catch (err) {
-    console.warn("resizeTo blocked:", err);
-  }
+function pickRandomRemaining() {
+  const index = Math.floor(Math.random() * remaining.length);
+  const [cell] = remaining.splice(index, 1);
+  return cell;
 }
 
-function openFeatureWindow(key, feature) {
-  const existing = featureWindows[key];
-  if (existing && !existing.win.closed) return existing;
+async function onOpenClick() {
+  pruneClosedChildren();
 
-  const box = latestBoxes[key];
-  const size = box
-    ? contentSizeFromBox(box)
-    : { width: TARGET_LONG_SIDE, height: Math.round(TARGET_LONG_SIDE * 0.6) };
-
-  const win = window.open(
-    "",
-    `face-feature-${key}`,
-    `popup=yes,width=${size.width},height=${size.height + 28},left=${feature.left},top=${feature.top}`,
-  );
-  if (!win) return null;
-
-  win.document.write(`<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <title>${feature.label}</title>
-  <style>
-    html, body {
-      margin: 0;
-      padding: 0;
-      background: #000;
-      overflow: hidden;
-      width: fit-content;
-      height: fit-content;
-    }
-    canvas {
-      display: block;
-      background: #000;
-      transform: scaleX(-1);
-    }
-  </style>
-</head>
-<body>
-  <canvas id="view" width="${size.width}" height="${size.height}"></canvas>
-</body>
-</html>`);
-  win.document.close();
-
-  const canvas = win.document.getElementById("view");
-  applyCanvasSize(canvas, size.width, size.height);
-
-  const entry = {
-    win,
-    canvas,
-    lastResizeAt: 0,
-    lastW: size.width,
-    lastH: size.height,
-  };
-  featureWindows[key] = entry;
-
-  const refine = () =>
-    resizeFeatureWindow(entry, size.width, size.height, { force: true });
-  setTimeout(refine, 50);
-  setTimeout(refine, 200);
-
-  win.addEventListener("beforeunload", () => {
-    if (featureWindows[key]?.win === win) featureWindows[key] = null;
-  });
-
-  return entry;
-}
-
-function focusFeatureWindows() {
-  for (const key of ["leftEye", "rightEye", "nose", "mouth"]) {
-    const entry = featureWindows[key];
-    if (entry && !entry.win.closed) {
-      try {
-        entry.win.focus();
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-}
-
-function openAllFeatureWindows() {
-  let opened = 0;
-  let blocked = 0;
-  for (const [key, feature] of Object.entries(FEATURES)) {
-    const entry = openFeatureWindow(key, feature);
-    if (entry) {
-      opened += 1;
-      const box = latestBoxes[key];
-      if (box) {
-        const size = contentSizeFromBox(box);
-        resizeFeatureWindow(entry, size.width, size.height, { force: true });
-      }
-    } else {
-      blocked += 1;
-    }
-  }
-
-  setTimeout(focusFeatureWindows, 0);
-  setTimeout(focusFeatureWindows, 100);
-  setTimeout(focusFeatureWindows, 300);
-
-  if (blocked) {
-    windowHint.textContent =
-      "Some windows were blocked. Allow pop-ups for this site, then click again.";
-  } else if (!latestBoxes.leftEye) {
-    windowHint.textContent =
-      "Main window docked. Face the camera so feature windows can size to each part.";
-  } else {
-    windowHint.textContent =
-      "Main window is on the right 1/3. Feature windows follow each part’s aspect ratio.";
-  }
-  return opened;
-}
-
-function clearCanvas(canvas) {
-  if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#000";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-}
-
-function drawCropToWindow(key, videoEl, box, srcScaleX, srcScaleY) {
-  const entry = featureWindows[key];
-  if (!entry || entry.win.closed) {
-    featureWindows[key] = null;
+  if (remaining.length === 0 || opening) {
+    updateOpenButton();
     return;
   }
 
-  const size = contentSizeFromBox(box);
-  resizeFeatureWindow(entry, size.width, size.height);
+  const cell = pickRandomRemaining();
+  opening = true;
+  updateOpenButton();
 
-  const { canvas } = entry;
-  const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#000";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(
-    videoEl,
-    box.x * srcScaleX,
-    box.y * srcScaleY,
-    box.width * srcScaleX,
-    box.height * srcScaleY,
-    0,
-    0,
-    canvas.width,
-    canvas.height,
+  const ok = await openCellWindow(cell.col, cell.row);
+  if (!ok) {
+    remaining.push(cell);
+  }
+
+  opening = false;
+  updateOpenButton();
+}
+
+function placeEntry(entry) {
+  const origin = cellOrigin(entry.col, entry.row);
+  try {
+    entry.win.moveTo(origin.left, origin.top);
+    if (entry.winW && entry.winH) {
+      entry.win.resizeTo(entry.winW, entry.winH);
+    }
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function shuffleChildPositions() {
+  pruneClosedChildren();
+  const entries = [...childWindows];
+  if (entries.length < 2) return;
+
+  const cells = entries.map((entry) => ({ col: entry.col, row: entry.row }));
+  for (let i = cells.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [cells[i], cells[j]] = [cells[j], cells[i]];
+  }
+
+  entries.forEach((entry, i) => {
+    entry.col = cells[i].col;
+    entry.row = cells[i].row;
+    placeEntry(entry);
+  });
+}
+
+function snapChildrenToGrid() {
+  forEachOpenChild((entry) => {
+    placeEntry(entry);
+  });
+}
+
+async function refreshAllPlantPhotos() {
+  const entries = [];
+  forEachOpenChild((entry) => entries.push(entry));
+
+  await Promise.all(
+    entries.map(async (entry) => {
+      try {
+        const plant = await takePlant();
+        if (entry.win.closed) return;
+        writePlantDocument(entry.win, plant);
+        placeEntry(entry);
+        initRainForWindow(entry.win);
+        applySpin(entry.win, spinOn);
+        applyBreathe(entry.win, breatheOn);
+        applyPulse(entry.win, pulseOn);
+        applyRain(entry.win, rainOn);
+        applyBlur(entry.win, blurOn);
+      } catch (err) {
+        console.warn(err);
+      }
+    })
   );
 }
 
-function startDetectionLoop() {
-  if (detectionStarted) return;
-  detectionStarted = true;
+function onKeyDown(event) {
+  if (event.metaKey || event.ctrlKey || event.altKey) {
+    return;
+  }
 
-  const canvas = faceapi.createCanvasFromMedia(video);
-  stage.append(canvas);
-  const ctx = canvas.getContext("2d");
+  const key = event.key;
 
-  const displaySize = {
-    width: video.videoWidth || video.width,
-    height: video.videoHeight || video.height,
-  };
-  faceapi.matchDimensions(canvas, displaySize);
+  if (key === "1") {
+    event.preventDefault();
+    forEachOpenChild((entry) => {
+      entry.win.alert("alert");
+    });
+  } else if (key === "2") {
+    event.preventDefault();
+    forEachOpenChild((entry) => {
+      entry.win.confirm("confirm?");
+    });
+  } else if (key === "3") {
+    event.preventDefault();
+    forEachOpenChild((entry) => {
+      entry.win.prompt("prompt:");
+    });
+  } else if (key === "4") {
+    event.preventDefault();
+    refreshAllPlantPhotos();
+  } else if (key === "5") {
+    event.preventDefault();
+    spinOn = !spinOn;
+    forEachOpenChild((entry) => applySpin(entry.win, spinOn));
+  } else if (key === "6") {
+    event.preventDefault();
+    breatheOn = !breatheOn;
+    forEachOpenChild((entry) => applyBreathe(entry.win, breatheOn));
+  } else if (key === "7") {
+    event.preventDefault();
+    pulseOn = !pulseOn;
+    forEachOpenChild((entry) => applyPulse(entry.win, pulseOn));
+  } else if (key === "8") {
+    event.preventDefault();
+    shuffleChildPositions();
+  } else if (key === "9") {
+    event.preventDefault();
+    spinOn = false;
+    breatheOn = false;
+    pulseOn = false;
+    rainOn = false;
+    blurOn = false;
+    forEachOpenChild((entry) => {
+      resetChildVisuals(entry.win);
+      applyRain(entry.win, false);
+      applyBlur(entry.win, false);
+    });
+  } else if (key === "0") {
+    event.preventDefault();
+    snapChildrenToGrid();
+  } else if (key === "r" || key === "R") {
+    event.preventDefault();
+    rainOn = !rainOn;
+    forEachOpenChild((entry) => applyRain(entry.win, rainOn));
+  } else if (key === "b" || key === "B") {
+    event.preventDefault();
+    blurOn = !blurOn;
+    forEachOpenChild((entry) => applyBlur(entry.win, blurOn));
+  }
+}
 
-  setInterval(async () => {
-    const detections = await faceapi
-      .detectAllFaces(video, new faceapi.TinyFaceDetectorOptions())
-      .withFaceLandmarks();
+rebuildRemaining();
+syncPinnedToScreen();
+updateOpenButton();
+ensurePlantPool();
+window.addEventListener("resize", syncPinnedToScreen);
+setInterval(() => {
+  syncPinnedToScreen();
+  pruneClosedChildren();
+}, 200);
+function openSitePopup(url, name, slot) {
+  const grid = gridBounds();
+  const width = Math.max(280, Math.floor(grid.width / 2.2));
+  const height = Math.max(360, Math.floor(grid.height * 0.85));
+  const gap = 16;
+  const left = Math.round(grid.left + 12 + slot * (width + gap));
+  const top = Math.round(grid.top + (grid.height - height) / 2);
+  const features = [
+    "popup=yes",
+    `width=${width}`,
+    `height=${height}`,
+    `left=${left}`,
+    `top=${top}`,
+  ].join(",");
 
-    const resized = faceapi.resizeResults(detections, displaySize);
+  const win = window.open(url, name, features);
+  if (!win) return null;
+  try {
+    win.moveTo(left, top);
+    win.resizeTo(width, height);
+  } catch (_) {
+    /* ignore */
+  }
+  keepMainOnTop(win);
+  return win;
+}
 
-    ctx.fillStyle = "#000";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+function openYoutubePopup(videoId, start) {
+  const id = videoId || "dpME5KSA31o";
+  const t = start || 0;
+  const url =
+    `${YOUTUBE_PLAYER_URL}?v=${encodeURIComponent(id)}` +
+    (t > 0 ? `&t=${t}` : "");
+  return openSitePopup(url, `youtube-${id}`, 2);
+}
 
-    const srcScaleX =
-      (video.videoWidth || displaySize.width) / displaySize.width;
-    const srcScaleY =
-      (video.videoHeight || displaySize.height) / displaySize.height;
+function openLamPopup() {
+  const grid = gridBounds();
+  const width = Math.max(280, Math.floor(grid.width * 0.35));
+  const height = Math.max(200, Math.floor(grid.height * 0.35));
+  const left = Math.round(grid.left + 24);
+  const top = Math.round(grid.top + grid.height - height - 24);
+  const features = [
+    "popup=yes",
+    `width=${width}`,
+    `height=${height}`,
+    `left=${left}`,
+    `top=${top}`,
+  ].join(",");
 
-    if (!resized.length) {
-      for (const key of Object.keys(FEATURES)) {
-        latestBoxes[key] = null;
-        const entry = featureWindows[key];
-        if (entry && !entry.win.closed) clearCanvas(entry.canvas);
+  const win = window.open("about:blank", `lam-${Date.now()}`, features);
+  if (!win) return null;
+
+  try {
+    win.moveTo(left, top);
+    win.resizeTo(width, height);
+  } catch (_) {
+    /* ignore */
+  }
+
+  const galleryUrl = LAM_GALLERY_URL.replace(/"/g, "&quot;");
+  win.document.open();
+  win.document.write(`<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <title>lam</title>
+    <style>
+      html, body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #fff;
+      }
+      .corner {
+        position: fixed;
+        right: 14px;
+        bottom: 14px;
+        text-align: right;
+        font: 400 14px/1.35 "Times New Roman", Times, serif;
+        color: #111;
+      }
+      .corner .name {
+        margin: 0 0 0.25em;
+      }
+      .corner a {
+        color: #111;
+        text-decoration: underline;
+        text-underline-offset: 0.18em;
+        word-break: break-all;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="corner">
+      <p class="name">lam</p>
+      <a href="${galleryUrl}" target="_blank" rel="noopener noreferrer">${galleryUrl}</a>
+    </div>
+  </body>
+</html>`);
+  win.document.close();
+  keepMainOnTop(win);
+  return win;
+}
+
+function openSpecial(special) {
+  if (special.type === "panora") {
+    openSitePopup(PANORA_URL, "panora", 0);
+  } else if (special.type === "kalimba") {
+    openSitePopup(KALIMBA_URL, "kalimba", 1);
+  } else if (special.type === "youtube") {
+    openYoutubePopup(special.videoId, special.start || 0);
+  } else if (special.type === "openfield") {
+    openSitePopup(OPENFIELD_URL, "openfield", 3);
+  }
+}
+
+/**
+ * "......" sequence:
+ * 1 → lam
+ * then mostly plants; every SPECIAL_EVERY clicks after the first,
+ * insert panora → kalimba → youtube#1 → youtube#2 → open field (once each).
+ * Each special removes one "."; after all specials, each further click
+ * removes one more until the button disappears.
+ */
+async function onDotClick() {
+  if (opening || dotsLeft <= 0 || dotBtn.hidden) return;
+
+  if (allSpecialsDone) {
+    consumeDot();
+    if (dotsLeft <= 0) return;
+  }
+
+  clickCount += 1;
+
+  if (clickCount === 1) {
+    openLamPopup();
+    return;
+  }
+
+  const afterFirst = clickCount - 1;
+  if (afterFirst % SPECIAL_EVERY === 0) {
+    const specialIndex = afterFirst / SPECIAL_EVERY - 1;
+    if (specialIndex >= 0 && specialIndex < SPECIALS.length) {
+      openSpecial(SPECIALS[specialIndex]);
+      specialsOpened += 1;
+      consumeDot();
+      if (specialsOpened >= SPECIALS.length) {
+        allSpecialsDone = true;
       }
       return;
     }
+  }
 
-    const face = resized[0];
-    const positions = face.landmarks.positions;
-
-    for (const [key, feature] of Object.entries(FEATURES)) {
-      const points = feature.indices.map((i) => positions[i]);
-      const box = boxFromPoints(
-        points,
-        feature.pad,
-        displaySize.width,
-        displaySize.height,
-      );
-      latestBoxes[key] = box;
-
-      ctx.drawImage(
-        video,
-        box.x * srcScaleX,
-        box.y * srcScaleY,
-        box.width * srcScaleX,
-        box.height * srcScaleY,
-        box.x,
-        box.y,
-        box.width,
-        box.height,
-      );
-
-      ctx.strokeStyle = "#fff";
-      ctx.lineWidth = 2;
-      ctx.strokeRect(box.x, box.y, box.width, box.height);
-
-      drawCropToWindow(key, video, box, srcScaleX, srcScaleY);
-    }
-  }, 100);
+  await onOpenClick();
 }
 
-loadModels()
-  .then(() => {
-    loading.hidden = true;
-    app.hidden = false;
-    return startVideo();
-  })
-  .catch((err) => {
-    console.error(err);
-    progressLabel.textContent = "Failed to load models";
-  });
-
-startSessionBtn.addEventListener("click", (event) => {
-  event.preventDefault();
-  sessionStarted = true;
-
-  const docked = dockMainWindow();
-  openAllFeatureWindows();
-
-  startSessionBtn.hidden = true;
-  openWindowsBtn.hidden = false;
-
-  if (!docked) {
-    windowHint.textContent =
-      "This browser blocked resizing the main tab. Feature windows still opened — drag/resize the main window to the right if needed.";
-  }
+dotBtn.textContent = DOT_LABEL_START;
+dotBtn.addEventListener("click", () => {
+  onDotClick();
 });
-
-openWindowsBtn.addEventListener("click", (event) => {
-  event.preventDefault();
-  openAllFeatureWindows();
-});
-
-// Only start detection once video has data (avoid duplicate loops / errors)
-video.addEventListener(
-  "playing",
-  () => {
-    startDetectionLoop();
-  },
-  { once: true },
-);
+window.addEventListener("keydown", onKeyDown);
